@@ -10,15 +10,6 @@ if TYPE_CHECKING:
 
 
 class Config:
-    BRANCH_SHORT_CODES = {
-        "Computer Science and Engineering": "CSE",
-        "Computer Science and Engineering (AI&ML)": "CSE(AI-ML)",
-        "Electronics and Communication Engineering": "ECE",
-        "Mechanical Engineering": "ME",
-        "Electrical and Electronics Engineering": "EEE",
-        "Biotechnology": "BT",
-    }
-
     ROLES = {
         "FUNCTIONAL": {
             "ADMIN": 1456845605476368598,
@@ -47,8 +38,8 @@ class Config:
             "2020": 1526161929549381632,
         },
         "CAMPUS": {
-            "RR": 1419668312740069447,
-            "EC": 1419668358483280023,
+            "RRC": 1419668312740069447,
+            "ECC": 1419668358483280023,
         },
     }
 

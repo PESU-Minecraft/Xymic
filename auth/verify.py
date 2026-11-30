@@ -28,11 +28,7 @@ def _year_from_srn(srn: str) -> str | None:
 
 
 def _resolve_branch(data: dict) -> str | None:
-    profile = data.get("profile", {})
-    branch = profile.get("branch")
-    if branch:
-        cleaned = branch.strip()
-        return Config.BRANCH_SHORT_CODES.get(cleaned)
+    return data.get("profile", {}).get("branchShortCode")
 
 
 
@@ -82,7 +78,7 @@ class SlashVerify(commands.Cog):
 
         if not isinstance(interaction.user, discord.Member):
             await interaction.followup.send(
-                "What you wanna achieve with this brother/sister? (you must be a member of the PESU-MC to verify)",
+                "dawgg, what u wanna achieve with this? (you must be a member of the PESU-MC to verify)",
                 ephemeral=True,
             )
             return
@@ -94,10 +90,50 @@ class SlashVerify(commands.Cog):
             {"userId": str(member.id), "linkedAt": {"$exists": True}}
         )
         if existing:
-            await interaction.followup.send(
-                "Your account is already verified gng, chillout!",
-                ephemeral=True,
-            )
+            roles_to_restore: list[discord.Role] = []
+            year = existing.get("year", "")
+            year_key = year.removeprefix("Batch of ") if isinstance(year, str) else ""
+            campus_key = existing.get("campus")
+            for category, key in [
+                ("YEAR", year_key),
+                ("BRANCH", existing.get("branch")),
+                ("CAMPUS", campus_key),
+            ]:
+                if key:
+                    try:
+                        role = self.config.get_role(category, key)
+                        if role not in member.roles:
+                            roles_to_restore.append(role)
+                    except ValueError:
+                        pass
+            try:
+                verified_role = self.config.verified_role
+                if verified_role not in member.roles:
+                    roles_to_restore.append(verified_role)
+                if roles_to_restore:
+                    await member.add_roles(
+                        *roles_to_restore, reason="Restored verification roles via /verify"
+                    )
+            except ValueError:
+                pass
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    "Your account is already verified, but I lack permission to restore your roles. Contact an admin!",
+                    ephemeral=True,
+                )
+                return
+
+            if roles_to_restore:
+                await interaction.followup.send(
+                    "Welcome back homie! Your account was already verified, so I restored your missing roles: "
+                    + ", ".join(role.name for role in roles_to_restore),
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    "Your account is already verified gng, chillout!",
+                    ephemeral=True,
+                )
             return
 
         srn_conflict = await self.client.link_collection.find_one(
@@ -137,12 +173,10 @@ class SlashVerify(commands.Cog):
                 if data
                 else "Could not reach the PESUAuth API."
             )
-            await interaction.followup.send(
-                f"Verification failed: {msg}\n\nCheck your SRN and password and try again.",
-                ephemeral=True,
-            )
+            await interaction.followup.send(f"Verification failed: {msg}", ephemeral=True)
             return
-        
+
+
         profile = data.get("profile", {})
         srn_val = profile.get("srn")
         prn_val = profile.get("prn")
@@ -157,24 +191,26 @@ class SlashVerify(commands.Cog):
         else:
             verified_srn_or_prn = srn.strip().upper()
 
-        campus_api = profile.get("campus", "RR").strip().upper()
+        campus_code = str(profile.get("campusCode", "")).strip()
+        campus_api = {"1": "RRC", "2": "ECC"}.get(campus_code)
         year = _year_from_srn(verified_srn_or_prn)
         
-        branch_key = _resolve_branch(data)
-        if branch_key not in self.config.ROLES.get("BRANCH", {}):
-            branch_key = "OTHER"
+        branch_role_key = _resolve_branch(data)
+        if branch_role_key not in self.config.ROLES.get("BRANCH", {}):
+            branch_role_key = "OTHER"
 
         if year:
             grad_year = str(int(year) + 4)
             display_year = f"Batch of {grad_year}"
             
-        display_campus = "RRC" if campus_api == "RR" else "ECC" if campus_api == "EC" else campus_api
-        # i like to call it RR'C' and EC'C' so ....had to do this drama ^^ 
+        display_campus = campus_api or f"Unknown campus code ({campus_code})"
+
+
         roles_to_add: list[discord.Role] = []
         skipped: list[str] = []
         for role_type, key, label in [
             ("YEAR", grad_year, f"Year ({display_year})"),
-            ("BRANCH", branch_key, f"Branch ({branch_key})"),
+            ("BRANCH", branch_role_key, f"Branch ({branch_role_key})"),
             ("CAMPUS", campus_api, f"Campus ({display_campus})"),
         ]:
             if key:
@@ -206,7 +242,7 @@ class SlashVerify(commands.Cog):
                 "$set": {
                     "userId": str(member.id),
                     "srnHash": srn_hash,
-                    "branch": branch_key,
+                    "branch": branch_role_key,
                     "year": display_year,
                     "campus": display_campus,
                     "linkedAt": now,
@@ -222,7 +258,7 @@ class SlashVerify(commands.Cog):
             log.add_field(
                 name="User", value=f"{member.mention} ({member.id})", inline=False
             )
-            log.add_field(name="Branch", value=branch_key, inline=True)
+            log.add_field(name="Branch", value=branch_role_key, inline=True)
             log.add_field(name="Year", value=display_year, inline=True)
             log.add_field(name="Campus", value=display_campus, inline=True)
             if skipped:
@@ -338,11 +374,11 @@ class SlashVerify(commands.Cog):
     async def info(
         self, interaction: discord.Interaction, user: discord.Member
     ) -> None:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
 
         if not isinstance(interaction.user, discord.Member):
             await interaction.followup.send(
-                "This command can only be used inside the server.", ephemeral=True
+                "This command can only be used inside the server.", ephemeral=False
             )
             return
         if not self.config.is_admin(interaction.user):
@@ -354,7 +390,7 @@ class SlashVerify(commands.Cog):
         record = await self.client.link_collection.find_one({"userId": str(user.id)})
         if not record:
             await interaction.followup.send(
-                f"{user.mention} has not been verified.", ephemeral=True
+                f"{user.mention} has not been verified.", ephemeral=False
             )
             return
 
@@ -375,7 +411,7 @@ class SlashVerify(commands.Cog):
             )
 
         embed.set_footer(text="Xymic")
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=False)
 
     @info.error
     async def info_error(
@@ -387,7 +423,7 @@ class SlashVerify(commands.Cog):
             else error
         )
         await interaction.followup.send(
-            embed=build_unknown_error_embed(orig), ephemeral=True
+            embed=build_unknown_error_embed(orig), ephemeral=False
         )
 
     @app_commands.command(
