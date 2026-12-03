@@ -64,7 +64,7 @@ bot = commands.Bot(
 )
 tree = bot.tree
 
-# new async client for auth db, cuz 1 project db can only have 1 cluster under mongo free plan
+# Keep auth data on its own Mongo cluster.
 mongo_uri = os.getenv("AUTH_MONGO_URI", os.getenv("MONGO_URI", ""))
 auth_db_name = os.getenv("AUTH_DB_NAME", "xymic")
 _mongo = AsyncMongoClient(mongo_uri, tz_aware=True) if mongo_uri else None
@@ -282,11 +282,31 @@ async def on_ready():
         check_server.start()
 
 
+async def _log_member_event(
+    user: discord.User | discord.Member,
+    title: str,
+    description: str,
+    color: discord.Color,
+    fields: dict[str, str] | None = None,
+) -> None:
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=color,
+        timestamp=datetime.now(tz=timezone.utc),
+    )
+    embed.add_field(name="User", value=f"{user.mention} ({user.id})", inline=False)
+    for name, value in (fields or {}).items():
+        embed.add_field(name=name, value=value, inline=False)
+    await Config(bot).mod_logs_channel.send(embed=embed)
+
+
 @bot.event
 async def on_member_join(member: discord.Member):
     user_id = str(member.id)
     record = await bot.link_collection.find_one({"userId": user_id})
-    if record is None:
+    is_new_member = record is None
+    if is_new_member:
         await bot.link_collection.update_one(
             {"userId": user_id},
             {
@@ -300,17 +320,44 @@ async def on_member_join(member: discord.Member):
         )
         record = await bot.link_collection.find_one({"userId": user_id})
 
+    if record and "banned" not in record:
+        await bot.link_collection.update_one(
+            {"userId": user_id, "banned": {"$exists": False}},
+            {"$set": {"banned": False}},
+        )
+        record["banned"] = False
+
     if record and record.get("banned", False):
         try:
             await member.send("You are banned from this server.")
         except discord.Forbidden:
             pass
-        await member.ban(reason="Previously banned from the server")
+        try:
+            await member.ban(reason="Previously banned from the server")
+            await _log_member_event(
+                member,
+                "Banned member attempted to rejoin",
+                "The member was banned again; roles were not restored.",
+                discord.Color.red(),
+            )
+        except discord.Forbidden:
+            await _log_member_event(
+                member,
+                "Banned member could not be removed",
+                "The member is marked as banned, but I lack permission to ban them.",
+                discord.Color.red(),
+            )
         return
 
     config = Config(bot)
-    if record and record.get("linkedAt"):
+    profile_complete = (
+        record
+        and record.get("linkedAt")
+        and all(record.get(key) for key in ("branch", "year", "campus"))
+    )
+    if profile_complete:
         roles_to_add = []
+        missing_roles = []
         year = record.get("year", "")
         year_key = year.removeprefix("Batch of ") if isinstance(year, str) else ""
         for category, key in [
@@ -318,41 +365,80 @@ async def on_member_join(member: discord.Member):
             ("BRANCH", record.get("branch")),
             ("CAMPUS", record.get("campus")),
         ]:
-            if key:
-                try:
-                    role = config.get_role(category, key)
-                    if role not in member.roles:
-                        roles_to_add.append(role)
-                except ValueError:
-                    pass
+            try:
+                role = config.get_role(category, key)
+                if role not in member.roles:
+                    roles_to_add.append(role)
+            except ValueError:
+                missing_roles.append(category)
         try:
             verified_role = config.verified_role
             if verified_role not in member.roles:
                 roles_to_add.append(verified_role)
         except ValueError:
-            pass
-        if roles_to_add:
-            await member.add_roles(
-                *roles_to_add, reason="Restored verification roles on rejoin"
+            missing_roles.append("Verified")
+
+        try:
+            if roles_to_add:
+                await member.add_roles(
+                    *roles_to_add, reason="Restored verification roles on rejoin"
+                )
+            await _log_member_event(
+                member,
+                "Returning member verified",
+                "Restored the saved verification roles."
+                if roles_to_add
+                else "The member already had all saved roles.",
+                discord.Color.green(),
+                {
+                    "Roles restored": ", ".join(role.name for role in roles_to_add)
+                    or "None",
+                    "Roles not found": ", ".join(missing_roles) or "None",
+                },
+            )
+        except discord.Forbidden:
+            await _log_member_event(
+                member,
+                "Role restoration failed",
+                "I lack permission to restore the member's verification roles.",
+                discord.Color.orange(),
             )
         return
 
     if not bot.verify_enabled:
-        await member.add_roles(
-            config.verified_role,
-            reason="Verification is disabled, giving player role on join",
-        )
+        try:
+            await member.add_roles(
+                config.verified_role,
+                reason="Verification is disabled, giving player role on join",
+            )
+            description = "New member joined while verification was disabled; assigned the verified role."
+        except (discord.Forbidden, ValueError):
+            description = "New member joined while verification was disabled, but I could not assign the verified role."
     else:
         try:
             await member.send(
-                "Welcome! Run `/verify` in the server to verify your account and receive your roles."
+                "Your verification record is missing profile details. Run `/verify` in the server once to restore your roles."
             )
         except discord.Forbidden:
             pass
+        description = (
+            "New member joined and was prompted to run `/verify`."
+            if is_new_member
+            else "Returning member has incomplete verification data and was prompted to run `/verify`."
+        )
+
+    await _log_member_event(
+        member,
+        "New member joined" if is_new_member else "Returning member needs verification",
+        description,
+        discord.Color.blurple(),
+    )
 
 
 @bot.event
 async def on_member_ban(guild: discord.Guild, user: discord.User):
+    record = await bot.link_collection.find_one({"userId": str(user.id)})
+    already_marked_banned = bool(record and record.get("banned"))
     await bot.link_collection.update_one(
         {"userId": str(user.id)},
         {
@@ -365,21 +451,42 @@ async def on_member_ban(guild: discord.Guild, user: discord.User):
         },
         upsert=True,
     )
+    if not already_marked_banned:
+        await _log_member_event(
+            user,
+            "Member banned",
+            "The member's database record is marked as banned.",
+            discord.Color.red(),
+        )
+
+
+@bot.event
+async def on_member_unban(guild: discord.Guild, user: discord.User):
+    await bot.link_collection.update_one(
+        {"userId": str(user.id)},
+        {
+            "$set": {"banned": False},
+            "$unset": {"bannedAt": "", "bannedBy": ""},
+        },
+    )
+    await _log_member_event(
+        user,
+        "Member unbanned",
+        "The ban flag was cleared; the member may rejoin.",
+        discord.Color.green(),
+    )
 
 
 @bot.event
 async def on_member_remove(member: discord.Member):
     record = await bot.link_collection.find_one({"userId": str(member.id)})
-    if record:
-        config = Config(bot)
-        log = discord.Embed(
-            title="Member left; record retained",
-            description=f"Retained member record for {member.mention}",
-            color=discord.Color.orange(),
-            timestamp=datetime.now(tz=timezone.utc),
+    if record and not record.get("banned"):
+        await _log_member_event(
+            member,
+            "Member left; record retained",
+            "The member's verification record was retained.",
+            discord.Color.orange(),
         )
-        log.add_field(name="User", value=f"{member} ({member.id})")
-        await config.mod_logs_channel.send(embed=log)
 
 
 @bot.event

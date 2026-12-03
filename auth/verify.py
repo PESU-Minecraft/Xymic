@@ -12,7 +12,6 @@ from discord.ext import commands
 from auth.config import Config
 from auth.general import build_unknown_error_embed
 
-# this shit not gonna change so, no need .env
 _PESUAUTH_URL = "https://pesu-auth.onrender.com/authenticate"
 
 
@@ -100,7 +99,7 @@ class SlashVerify(commands.Cog):
         existing = await self.client.link_collection.find_one(
             {"userId": str(member.id), "linkedAt": {"$exists": True}}
         )
-        if existing:
+        if existing and all(existing.get(key) for key in ("branch", "year", "campus")):
             roles_to_restore: list[discord.Role] = []
             year = existing.get("year", "")
             year_key = year.removeprefix("Batch of ") if isinstance(year, str) else ""
@@ -341,16 +340,102 @@ class SlashVerify(commands.Cog):
         try:
             await user.ban(reason=reason or f"Banned by {interaction.user}")
         except discord.Forbidden:
+            log = discord.Embed(
+                title="Ban failed",
+                description="The ban flag was saved, but I lack permission to ban the member.",
+                color=discord.Color.red(),
+                timestamp=datetime.now(tz=timezone.utc),
+            )
+            log.add_field(name="User", value=f"{user.mention} ({user.id})")
+            log.add_field(name="By", value=interaction.user.mention)
+            await self.config.mod_logs_channel.send(embed=log)
             await interaction.followup.send(
                 "The ban record was saved, but I lack permission to ban this member.",
                 ephemeral=True,
             )
             return
 
+        log = discord.Embed(
+            title="Member banned",
+            description=reason or "Banned using /ban.",
+            color=discord.Color.red(),
+            timestamp=datetime.now(tz=timezone.utc),
+        )
+        log.add_field(name="User", value=f"{user.mention} ({user.id})")
+        log.add_field(name="By", value=interaction.user.mention)
+        await self.config.mod_logs_channel.send(embed=log)
         await interaction.followup.send(
             f"Banned {user.mention} and blocked their future verification.",
             ephemeral=True,
         )
+
+    @app_commands.command(
+        name="unban", description="Unban a user and clear their ban flag. Admin only!"
+    )
+    @app_commands.describe(
+        user_id="The Discord user ID to unban", reason="Reason for the unban"
+    )
+    async def unban(
+        self,
+        interaction: discord.Interaction,
+        user_id: str,
+        reason: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        if not isinstance(interaction.user, discord.Member) or not self.config.is_admin(
+            interaction.user
+        ):
+            await interaction.followup.send(
+                "You are not allowed to use this command.", ephemeral=True
+            )
+            return
+        if interaction.guild is None:
+            await interaction.followup.send(
+                "This command can only be used inside the server.", ephemeral=True
+            )
+            return
+        try:
+            user = await self.client.fetch_user(int(user_id.strip()))
+        except (ValueError, discord.NotFound):
+            await interaction.followup.send(
+                "Enter a valid Discord user ID.", ephemeral=True
+            )
+            return
+
+        try:
+            await interaction.guild.unban(
+                user, reason=reason or f"Unbanned by {interaction.user}"
+            )
+        except discord.NotFound:
+            await self.client.link_collection.update_one(
+                {"userId": str(user.id)},
+                {
+                    "$set": {"banned": False},
+                    "$unset": {"bannedAt": "", "bannedBy": ""},
+                },
+            )
+            log = discord.Embed(
+                title="Ban flag cleared",
+                description="The user was not Discord-banned; their database ban flag was cleared.",
+                color=discord.Color.green(),
+                timestamp=datetime.now(tz=timezone.utc),
+            )
+            log.add_field(name="User", value=f"{user} ({user.id})")
+            log.add_field(name="By", value=interaction.user.mention)
+            await self.config.mod_logs_channel.send(embed=log)
+            await interaction.followup.send(
+                "The user was not Discord-banned; their saved ban flag was cleared.",
+                ephemeral=True,
+            )
+            return
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "I lack permission to unban this user.", ephemeral=True
+            )
+            return
+
+        await interaction.followup.send(f"Unbanned {user}.", ephemeral=True)
 
     @app_commands.command(
         name="deverify", description="Remove a user's verification. Admin only!"
