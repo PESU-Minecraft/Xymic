@@ -15,6 +15,7 @@ from auth.general import build_unknown_error_embed
 # this shit not gonna change so, no need .env
 _PESUAUTH_URL = "https://pesu-auth.onrender.com/authenticate"
 
+
 def _hash_srn(srn: str) -> str:
     return hashlib.sha256(srn.strip().upper().encode()).hexdigest()
 
@@ -31,10 +32,7 @@ def _resolve_branch(data: dict) -> str | None:
     return data.get("profile", {}).get("branchShortCode")
 
 
-
-async def _call_pesuauth(
-    username: str, password: str
-) -> dict | None:
+async def _call_pesuauth(username: str, password: str) -> dict | None:
     payload = {
         "username": username,
         "password": password,
@@ -51,6 +49,7 @@ async def _call_pesuauth(
 async def _authenticate(username: str, password: str) -> dict | None:
     data = await _call_pesuauth(username, password)
     return data
+
 
 class SlashVerify(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
@@ -86,6 +85,18 @@ class SlashVerify(commands.Cog):
         member = interaction.user
         srn_hash = _hash_srn(srn)
 
+        banned = await self.client.link_collection.find_one(
+            {
+                "banned": True,
+                "$or": [{"userId": str(member.id)}, {"srnHash": srn_hash}],
+            }
+        )
+        if banned:
+            await interaction.followup.send(
+                "This account or SRN is banned from verification.", ephemeral=True
+            )
+            return
+
         existing = await self.client.link_collection.find_one(
             {"userId": str(member.id), "linkedAt": {"$exists": True}}
         )
@@ -112,7 +123,8 @@ class SlashVerify(commands.Cog):
                     roles_to_restore.append(verified_role)
                 if roles_to_restore:
                     await member.add_roles(
-                        *roles_to_restore, reason="Restored verification roles via /verify"
+                        *roles_to_restore,
+                        reason="Restored verification roles via /verify",
                     )
             except ValueError:
                 pass
@@ -173,17 +185,20 @@ class SlashVerify(commands.Cog):
                 if data
                 else "Could not reach the PESUAuth API."
             )
-            await interaction.followup.send(f"Verification failed: {msg}", ephemeral=True)
+            await interaction.followup.send(
+                f"Verification failed: {msg}", ephemeral=True
+            )
             return
-
 
         profile = data.get("profile", {})
         srn_val = profile.get("srn")
         prn_val = profile.get("prn")
-        
+
         def is_real_id(val: Any) -> bool:
-            return bool(val and str(val).strip().upper() not in ("NA", "N/A", "NONE", ""))
-            
+            return bool(
+                val and str(val).strip().upper() not in ("NA", "N/A", "NONE", "")
+            )
+
         if is_real_id(srn_val):
             verified_srn_or_prn = srn_val.strip().upper()
         elif is_real_id(prn_val):
@@ -194,7 +209,7 @@ class SlashVerify(commands.Cog):
         campus_code = str(profile.get("campusCode", "")).strip()
         campus_api = {"1": "RRC", "2": "ECC"}.get(campus_code)
         year = _year_from_srn(verified_srn_or_prn)
-        
+
         branch_role_key = _resolve_branch(data)
         if branch_role_key not in self.config.ROLES.get("BRANCH", {}):
             branch_role_key = "OTHER"
@@ -202,9 +217,8 @@ class SlashVerify(commands.Cog):
         if year:
             grad_year = str(int(year) + 4)
             display_year = f"Batch of {grad_year}"
-            
-        display_campus = campus_api or f"Unknown campus code ({campus_code})"
 
+        display_campus = campus_api or f"Unknown campus code ({campus_code})"
 
         roles_to_add: list[discord.Role] = []
         skipped: list[str] = []
@@ -246,7 +260,8 @@ class SlashVerify(commands.Cog):
                     "year": display_year,
                     "campus": display_campus,
                     "linkedAt": now,
-                }
+                },
+                "$setOnInsert": {"banned": False, "joinedAt": now},
             },
             upsert=True,
         )
@@ -289,6 +304,55 @@ class SlashVerify(commands.Cog):
         )
 
     @app_commands.command(
+        name="ban",
+        description="Ban a member and block future verification. Admin only!",
+    )
+    @app_commands.describe(user="The member to ban", reason="Reason for the ban")
+    async def ban(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        reason: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        if not isinstance(interaction.user, discord.Member) or not self.config.is_admin(
+            interaction.user
+        ):
+            await interaction.followup.send(
+                "You are not allowed to use this command.", ephemeral=True
+            )
+            return
+
+        await self.client.link_collection.update_one(
+            {"userId": str(user.id)},
+            {
+                "$set": {
+                    "userId": str(user.id),
+                    "banned": True,
+                    "bannedAt": datetime.now(tz=timezone.utc),
+                    "bannedBy": str(interaction.user.id),
+                },
+                "$setOnInsert": {"joinedAt": datetime.now(tz=timezone.utc)},
+            },
+            upsert=True,
+        )
+
+        try:
+            await user.ban(reason=reason or f"Banned by {interaction.user}")
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "The ban record was saved, but I lack permission to ban this member.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.followup.send(
+            f"Banned {user.mention} and blocked their future verification.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
         name="deverify", description="Remove a user's verification. Admin only!"
     )
     @app_commands.describe(user="The member to deverify")
@@ -319,7 +383,7 @@ class SlashVerify(commands.Cog):
         for cat_name in ["BRANCH", "YEAR", "CAMPUS"]:
             for role_id in self.config.ROLES.get(cat_name, {}).values():
                 verif_role_ids.add(role_id)
-        
+
         verified_id = self.config.ROLES.get("FUNCTIONAL", {}).get("VERIFIED")
         if verified_id:
             verif_role_ids.add(verified_id)

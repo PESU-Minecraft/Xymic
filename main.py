@@ -1,29 +1,29 @@
-import os
+import asyncio
 import json
-from dotenv import load_dotenv
-import asyncio
-import discord
-from discord.ext import commands, tasks
-from discord import app_commands
-import asyncio
+import os
 from datetime import datetime, timezone
 from urllib import error, parse, request
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
 from pymongo import AsyncMongoClient
+
+from auth.config import Config
+from stats.graphs import plot_metric
+from stats.mongo import duels_db, players, server_metrics
 from utils import (
-    is_admin,
-    get_player_count,
-    start_vm,
-    stop_vm,
-    stop_mc_server,
-    get_vm_status,
     format_duration,
     gb,
+    get_player_count,
+    get_vm_status,
+    is_admin,
     ping_stats,
+    start_vm,
+    stop_mc_server,
+    stop_vm,
 )
-
-from stats.graphs import plot_metric
-from stats.mongo import server_metrics, players, duels_db
-from auth.config import Config
 
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -34,32 +34,41 @@ intents.members = True
 
 MINECRAFT_COMMANDS = {"start", "stop", "stats", "graph", "duels", "players"}
 LEADERBOARD_LIMIT = 10
-PESUMC_API_BASE_URL = os.getenv("PESUMC_API_BASE_URL", "https://api.pesumc.top").rstrip("/")
+PESUMC_API_BASE_URL = os.getenv("PESUMC_API_BASE_URL", "https://api.pesumc.top").rstrip(
+    "/"
+)
 PESUMC_API_TOKEN = os.getenv("PESUMC_API_TOKEN", os.getenv("API_TOKEN", ""))
 PESUMC_CLIENT_ID = os.getenv("PESUMC_CLIENT_ID", os.getenv("CLIENT_ID", ""))
+
 
 class MinecraftCommandTree(app_commands.CommandTree):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.command and interaction.command.name in MINECRAFT_COMMANDS:
             mc_ready_env = os.getenv("MC_READY", "false") or "false"
             mc_ready = mc_ready_env.lower() == "true"
-            
+
             if not mc_ready:
                 await interaction.response.send_message(
                     "This feature is currently disabled because the Minecraft server services are offline.",
-                    ephemeral=False
+                    ephemeral=False,
                 )
                 return False
         return True
 
-bot = commands.Bot(command_prefix="$", intents=intents, help_command=None, tree_cls=MinecraftCommandTree)
+
+bot = commands.Bot(
+    command_prefix="$",
+    intents=intents,
+    help_command=None,
+    tree_cls=MinecraftCommandTree,
+)
 tree = bot.tree
 
 # new async client for auth db, cuz 1 project db can only have 1 cluster under mongo free plan
 mongo_uri = os.getenv("AUTH_MONGO_URI", os.getenv("MONGO_URI", ""))
 auth_db_name = os.getenv("AUTH_DB_NAME", "xymic")
 _mongo = AsyncMongoClient(mongo_uri, tz_aware=True) if mongo_uri else None
-bot.link_collection = _mongo[auth_db_name]["link"] 
+bot.link_collection = _mongo[auth_db_name]["link"]
 bot.verify_enabled = True
 
 empty_time = None
@@ -94,8 +103,7 @@ def embed_starting():
         discord.Embed(
             title=f"{CLOCK} Starting PESU Minecraft Server",
             description=(
-                "Your beloved server is booting up!\n\n"
-                f"This may take a while {PARROT}"
+                f"Your beloved server is booting up!\n\nThis may take a while {PARROT}"
             ),
             color=discord.Color.blue(),
             timestamp=datetime.now(timezone.utc),
@@ -207,11 +215,12 @@ def embed_vote_start():
         title="🗳️ Vote to Start Server",
         description=(
             f"React with {VOTE_EMOJI} to start the Minecraft server.\n\n"
-            f"Votes needed: **{REQUIRED_VOTES+1}**"
+            f"Votes needed: **{REQUIRED_VOTES + 1}**"
         ),
         color=discord.Color.blurple(),
         timestamp=datetime.now(timezone.utc),
     ).set_footer(text="Xymic")
+
 
 async def expire_vote(channel):
     global active_vote_message_id, current_votes, vote_task
@@ -223,6 +232,7 @@ async def expire_vote(channel):
         active_vote_message_id = None
         current_votes.clear()
         vote_task = None
+
 
 def embed_vm_stop():
     """
@@ -254,7 +264,7 @@ async def on_ready():
             tree.copy_global_to(guild=guild)
             await tree.sync(guild=guild)
             print(f"[DISCORD BOT] Synced commands to guild {guild_id}")
-            
+
             tree.clear_commands(guild=None)
             await tree.sync()
             # this to clear global comms , and to prevent dups
@@ -265,38 +275,112 @@ async def on_ready():
         print("[DISCORD BOT] Synced commands globally (no GUILD_ID set)")
 
     print(f"[DISCORD BOT] Logged in as {bot.user}")
-    
+
     mc_ready_env = os.getenv("MC_READY", "false") or "false"
     mc_ready = mc_ready_env.lower() == "true"
     if mc_ready:
         check_server.start()
 
+
 @bot.event
 async def on_member_join(member: discord.Member):
-    if not bot.verify_enabled:
+    user_id = str(member.id)
+    record = await bot.link_collection.find_one({"userId": user_id})
+    if record is None:
+        await bot.link_collection.update_one(
+            {"userId": user_id},
+            {
+                "$setOnInsert": {
+                    "userId": user_id,
+                    "banned": False,
+                    "joinedAt": datetime.now(tz=timezone.utc),
+                }
+            },
+            upsert=True,
+        )
+        record = await bot.link_collection.find_one({"userId": user_id})
+
+    if record and record.get("banned", False):
         try:
-            config = Config(bot)
+            await member.send("You are banned from this server.")
+        except discord.Forbidden:
+            pass
+        await member.ban(reason="Previously banned from the server")
+        return
+
+    config = Config(bot)
+    if record and record.get("linkedAt"):
+        roles_to_add = []
+        year = record.get("year", "")
+        year_key = year.removeprefix("Batch of ") if isinstance(year, str) else ""
+        for category, key in [
+            ("YEAR", year_key),
+            ("BRANCH", record.get("branch")),
+            ("CAMPUS", record.get("campus")),
+        ]:
+            if key:
+                try:
+                    role = config.get_role(category, key)
+                    if role not in member.roles:
+                        roles_to_add.append(role)
+                except ValueError:
+                    pass
+        try:
             verified_role = config.verified_role
-            if verified_role:
-                await member.add_roles(verified_role, reason="Verification is disabled, giving player role on join")
-                print(f"[JOIN] Assigned verified role to {member} (ID: {member.id}) on join (auth disabled)")
-        except Exception as e:
-            print(f"[JOIN] Failed to assign verified role to {member} (ID: {member.id}): {e}")
+            if verified_role not in member.roles:
+                roles_to_add.append(verified_role)
+        except ValueError:
+            pass
+        if roles_to_add:
+            await member.add_roles(
+                *roles_to_add, reason="Restored verification roles on rejoin"
+            )
+        return
+
+    if not bot.verify_enabled:
+        await member.add_roles(
+            config.verified_role,
+            reason="Verification is disabled, giving player role on join",
+        )
+    else:
+        try:
+            await member.send(
+                "Welcome! Run `/verify` in the server to verify your account and receive your roles."
+            )
+        except discord.Forbidden:
+            pass
+
+
+@bot.event
+async def on_member_ban(guild: discord.Guild, user: discord.User):
+    await bot.link_collection.update_one(
+        {"userId": str(user.id)},
+        {
+            "$set": {
+                "userId": str(user.id),
+                "banned": True,
+                "bannedAt": datetime.now(tz=timezone.utc),
+            },
+            "$setOnInsert": {"joinedAt": datetime.now(tz=timezone.utc)},
+        },
+        upsert=True,
+    )
+
 
 @bot.event
 async def on_member_remove(member: discord.Member):
-    if hasattr(bot, "link_collection") and bot.link_collection is not None:
-        result = await bot.link_collection.delete_one({"userId": str(member.id)})
-        if result.deleted_count > 0:
-            config = Config(bot)
-            log = discord.Embed(
-                title="Member left & de-verified",
-                description=f"Removed verification entry for {member.mention}",
-                color=discord.Color.orange(),
-                timestamp=datetime.now(tz=timezone.utc),
-            )
-            log.add_field(name="User", value=f"{member} ({member.id})")
-            await config.mod_logs_channel.send(embed=log)
+    record = await bot.link_collection.find_one({"userId": str(member.id)})
+    if record:
+        config = Config(bot)
+        log = discord.Embed(
+            title="Member left; record retained",
+            description=f"Retained member record for {member.mention}",
+            color=discord.Color.orange(),
+            timestamp=datetime.now(tz=timezone.utc),
+        )
+        log.add_field(name="User", value=f"{member} ({member.id})")
+        await config.mod_logs_channel.send(embed=log)
+
 
 @bot.event
 async def on_message(message):
@@ -366,15 +450,14 @@ async def start(interaction: discord.Interaction):
 
     if status == "RUNNING":
         await interaction.response.send_message(
-            "🟢 The server is already online.",
-            ephemeral=False
+            "🟢 The server is already online.", ephemeral=False
         )
         return
 
     if status != "TERMINATED":
         await interaction.response.send_message(
             "🟡 The VM is currently busy. Please wait until it is fully stopped.",
-            ephemeral=False
+            ephemeral=False,
         )
         return
 
@@ -386,15 +469,13 @@ async def start(interaction: discord.Interaction):
 
     if active_vote_message_id is not None:
         await interaction.response.send_message(
-            "🗳️ A vote is already in progress. Please wait.",
-            ephemeral=True
+            "🗳️ A vote is already in progress. Please wait.", ephemeral=True
         )
         return
 
     current_votes = set()
     await interaction.response.send_message(
-        "🗳️ Vote started in this channel. React to participate.",
-        ephemeral=True
+        "🗳️ Vote started in this channel. React to participate.", ephemeral=True
     )
 
     vote_message = await interaction.channel.send(embed=embed_vote_start())
@@ -412,13 +493,13 @@ async def stop(interaction: discord.Interaction):
     """
     if not is_admin(interaction):
         await interaction.response.send_message(
-            embed=embed_no_permission(),
-            ephemeral=True
+            embed=embed_no_permission(), ephemeral=True
         )
         return
 
     await interaction.response.send_message(embed=embed_manual_stop())
     await shutdown_server(manual=True)
+
 
 @tasks.loop(seconds=10)
 async def check_server():
@@ -452,6 +533,7 @@ async def check_server():
         empty_time = None
         trigger_shutdown = False
         print("[SERVER CONTROL] Server is off")
+
 
 @tree.command(name="players", description="List online players")
 async def players_cmd(interaction: discord.Interaction):
@@ -513,7 +595,9 @@ async def stats(interaction: discord.Interaction, mode: str, player: str = None)
         player: The player for which information is to be retreived.
     """
     if mode is None:
-        await interaction.response.send_message("Usage: `/stats server` or `/stats player <name>`", ephemeral=True)
+        await interaction.response.send_message(
+            "Usage: `/stats server` or `/stats player <name>`", ephemeral=True
+        )
         return
 
     if mode.lower() == "server":
@@ -521,17 +605,23 @@ async def stats(interaction: discord.Interaction, mode: str, player: str = None)
         await stats_server(interaction)
     elif mode.lower() == "player":
         if not player:
-            await interaction.response.send_message("Usage: `/stats player <username>`", ephemeral=True)
+            await interaction.response.send_message(
+                "Usage: `/stats player <username>`", ephemeral=True
+            )
             return
         await interaction.response.defer()
         await stats_player(interaction, player)
     else:
-        await interaction.response.send_message("Unknown option. Use `server` or `player`.", ephemeral=True)
+        await interaction.response.send_message(
+            "Unknown option. Use `server` or `player`.", ephemeral=True
+        )
 
 
 @tree.command(name="graph", description="Show server performance graphs")
 @app_commands.describe(metric="Metric name", minutes="Time window in minutes")
-async def graph(interaction: discord.Interaction, metric: str = None, minutes: int = 60):
+async def graph(
+    interaction: discord.Interaction, metric: str = None, minutes: int = 60
+):
     """
     STACK: Stats
     Usage:
@@ -565,7 +655,7 @@ async def graph(interaction: discord.Interaction, metric: str = None, minutes: i
             "`deaths`               : Total deaths\n\n"
             "Example:\n"
             "`/graph cpu_sys 30`",
-            ephemeral=True
+            ephemeral=True,
         )
         return
 
@@ -587,7 +677,10 @@ async def graph(interaction: discord.Interaction, metric: str = None, minutes: i
     metric = metric.lower()
 
     if metric not in metric_map:
-        await interaction.response.send_message(f"Unknown metric.\nAvailable: {', '.join(metric_map.keys())}", ephemeral=True)
+        await interaction.response.send_message(
+            f"Unknown metric.\nAvailable: {', '.join(metric_map.keys())}",
+            ephemeral=True,
+        )
         return
 
     await interaction.response.defer()
@@ -647,8 +740,12 @@ async def stats_server(interaction):
         else "🟢 Server is **online**. Showing live data."
     )
 
-    embed.add_field(name="Players Online", value=doc.get("player_count", 0), inline=True)
-    embed.add_field(name="Loaded Chunks", value=doc.get("loaded_chunks", 0), inline=True)
+    embed.add_field(
+        name="Players Online", value=doc.get("player_count", 0), inline=True
+    )
+    embed.add_field(
+        name="Loaded Chunks", value=doc.get("loaded_chunks", 0), inline=True
+    )
 
     embed.add_field(
         name="CPU Usage",
@@ -687,8 +784,14 @@ async def stats_server(interaction):
         inline=False,
     )
 
-    embed.add_field(name="Uptime", value=format_duration(doc.get("uptime_ms", 0)), inline=True)
-    embed.add_field(name="Total Runtime", value=format_duration(doc.get("total_runtime_ms", 0)), inline=True)
+    embed.add_field(
+        name="Uptime", value=format_duration(doc.get("uptime_ms", 0)), inline=True
+    )
+    embed.add_field(
+        name="Total Runtime",
+        value=format_duration(doc.get("total_runtime_ms", 0)),
+        inline=True,
+    )
 
     await interaction.followup.send(embed=embed)
 
@@ -716,31 +819,53 @@ async def stats_player(interaction, username):
         timestamp=datetime.now(timezone.utc),
     )
 
-    embed.add_field(name="Status", value="🟢 Online" if online else "🔴 Offline", inline=True)
-    embed.add_field(name="Playtime", value=format_duration(doc.get("total_playtime_ms", 0)), inline=True)
+    embed.add_field(
+        name="Status", value="🟢 Online" if online else "🔴 Offline", inline=True
+    )
+    embed.add_field(
+        name="Playtime",
+        value=format_duration(doc.get("total_playtime_ms", 0)),
+        inline=True,
+    )
     embed.add_field(name="Total Joins", value=doc.get("total_joins", 0), inline=True)
     embed.add_field(name="Deaths", value=f"{true_deaths}", inline=True)
     embed.add_field(name="Player Kills", value=f"{true_player_kills}", inline=True)
     embed.add_field(name="Mob Kills", value=doc.get("mob_kills", 0), inline=True)
-    embed.add_field(name="Blocks Broken", value=doc.get("blocks_broken", 0), inline=True)
-    embed.add_field(name="Blocks Placed", value=doc.get("blocks_placed", 0), inline=True)
-    embed.add_field(name="Villager Trades", value=doc.get("villager_trades", 0), inline=True)
+    embed.add_field(
+        name="Blocks Broken", value=doc.get("blocks_broken", 0), inline=True
+    )
+    embed.add_field(
+        name="Blocks Placed", value=doc.get("blocks_placed", 0), inline=True
+    )
+    embed.add_field(
+        name="Villager Trades", value=doc.get("villager_trades", 0), inline=True
+    )
     embed.add_field(name="Animals bred", value=doc.get("animals_bred", 0), inline=True)
     embed.add_field(name="Advancements", value=doc.get("advancements", 0), inline=True)
-    embed.add_field(name="Messages Sent", value=doc.get("messages_sent", 0), inline=True)
+    embed.add_field(
+        name="Messages Sent", value=doc.get("messages_sent", 0), inline=True
+    )
 
     first_join = doc.get("first_join_ts")
     last_seen = doc.get("last_seen_ts")
 
     embed.add_field(
         name="First Join",
-        value=(f"<t:{first_join // 1000}:R>" if isinstance(first_join, int) and first_join > 0 else "-"),
+        value=(
+            f"<t:{first_join // 1000}:R>"
+            if isinstance(first_join, int) and first_join > 0
+            else "-"
+        ),
         inline=True,
     )
 
     embed.add_field(
         name="Last Seen",
-        value=(f"<t:{last_seen // 1000}:R>" if isinstance(last_seen, int) and last_seen > 0 else "-"),
+        value=(
+            f"<t:{last_seen // 1000}:R>"
+            if isinstance(last_seen, int) and last_seen > 0
+            else "-"
+        ),
         inline=True,
     )
 
@@ -786,7 +911,6 @@ def _fetch_api_json(path, params=None):
 
     with request.urlopen(api_request, timeout=10) as response:
         return json.loads(response.read().decode("utf-8"))
-
 
 
 async def _fetch_survival_leaderboard(sort_field):
@@ -848,7 +972,10 @@ async def _fetch_duels_leaderboard(stat_field):
 
         return sorted(
             docs,
-            key=lambda doc: (_safe_float(doc.get(stat_field, 0)), _safe_int(doc.get("wins", 0))),
+            key=lambda doc: (
+                _safe_float(doc.get(stat_field, 0)),
+                _safe_int(doc.get("wins", 0)),
+            ),
             reverse=True,
         )[:LEADERBOARD_LIMIT]
 
@@ -1035,7 +1162,9 @@ async def duels(interaction: discord.Interaction, username: str = None):
     """
 
     if not username:
-        await interaction.response.send_message("Usage: `/duels <username>`", ephemeral=True)
+        await interaction.response.send_message(
+            "Usage: `/duels <username>`", ephemeral=True
+        )
         return
 
     await interaction.response.defer()
@@ -1076,12 +1205,15 @@ async def duels(interaction: discord.Interaction, username: str = None):
     rating = doc.get("rating") or {}
 
     if rating:
-        rating_lines = [f"**{mode}**: `{value}`" for mode, value in sorted(rating.items())]
+        rating_lines = [
+            f"**{mode}**: `{value}`" for mode, value in sorted(rating.items())
+        ]
         embed.add_field(name="Ratings", value="\n".join(rating_lines), inline=False)
 
     embed.set_footer(text="Duels stats are synced periodically from the server.")
 
     await interaction.followup.send(embed=embed)
+
 
 async def shutdown_server(manual=False):
     """
@@ -1104,7 +1236,11 @@ async def shutdown_server(manual=False):
         await stop_vm()
         await channel.send(embed=embed_vm_stop())
 
-@tree.command(name="help", description="Show all bot commands or details about one command/category")
+
+@tree.command(
+    name="help",
+    description="Show all bot commands or details about one command/category",
+)
 @app_commands.describe(target="Command name or category")
 async def help_cmd(interaction: discord.Interaction, target: str = None):
     """
@@ -1147,9 +1283,17 @@ async def help_cmd(interaction: discord.Interaction, target: str = None):
 
             embed.title = f"/{command.name}"
             embed.add_field(name="Category", value=stack, inline=False)
-            embed.add_field(name="Description", value=command.description or "No description", inline=False)
+            embed.add_field(
+                name="Description",
+                value=command.description or "No description",
+                inline=False,
+            )
 
-            doc_lines = [line for line in doc.splitlines() if not line.strip().startswith("STACK:")]
+            doc_lines = [
+                line
+                for line in doc.splitlines()
+                if not line.strip().startswith("STACK:")
+            ]
 
             if doc_lines:
                 embed.add_field(
